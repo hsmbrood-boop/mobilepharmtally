@@ -2,6 +2,7 @@ package com.syn.syndrive
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -35,7 +36,10 @@ class SyncEngine(
         var failed = 0
         /** 이번 동기화로 새로 내려받은 .xlsx 파일 이름들 (PharmTally 새 매출 알림용) */
         val newExcelFiles = ArrayList<String>()
-        override fun toString() = "내려받음 ${downloaded}개, 건너뜀 $skipped, 실패 $failed"
+        /** 원드라이브가 알려줬지만 저장 위치를 알 수 없어 받지 못한 항목 수 */
+        var unresolved = 0
+        override fun toString() = "내려받음 ${downloaded}개, 건너뜀 $skipped, 실패 $failed" +
+            if (unresolved > 0) ", 위치불명 $unresolved" else ""
     }
 
     suspend fun sync(log: (String) -> Unit): Summary = withContext(Dispatchers.IO) {
@@ -52,6 +56,25 @@ class SyncEngine(
         val token = auth.getValidAccessToken()
         val fileMap = loadFileMap()
         val summary = Summary()
+
+        // 안전망: 약 1시간에 한 번(그리고 엔진이 바뀐 직후 한 번)은 변경분(delta)이 아니라
+        // 폴더 전체를 다시 훑는다. delta 에서 어떤 이유로든 항목을 놓쳤더라도 다음 전체
+        // 확인 때 빠진 파일이 채워진다. 이미 있는 같은 크기 파일은 다시 받지 않는다.
+        val nowMs = System.currentTimeMillis()
+        if (prefs.engineVersion != ENGINE_VERSION ||
+            nowMs - prefs.lastFullScanAt > FULL_SCAN_INTERVAL_MS
+        ) {
+            prefs.deltaLink = null
+        }
+
+        // 동기화 루트 폴더의 id. delta 항목에 parentReference.path 가 빠져 오는 경우
+        // (원드라이브 백엔드에 따라 생략됨) 부모 id 로 저장 위치를 계산하는 데 쓴다.
+        val rootId = runCatching {
+            graphGet(
+                "https://graph.microsoft.com/v1.0/me/drive/root:/${encodePath(remotePath)}?\$select=id",
+                token
+            ).optString("id")
+        }.getOrDefault("")
 
         // deltaLink가 없으면 첫 전체 열거 → 이미 있는 파일은 크기 비교로 재다운로드를 피한다
         val isInitial = prefs.deltaLink == null
@@ -74,7 +97,8 @@ class SyncEngine(
         // 2) 폴더 생성
         for (item in items) {
             if (item.has("deleted") || !item.has("folder")) continue
-            val rel = relativePath(item, remotePath, item.optString("name")) ?: continue
+            if (item.optString("id") == rootId) continue // 동기화 루트 폴더 자신
+            val rel = resolveRel(item, remotePath, rootId, fileMap) ?: continue
             File(localRoot, rel).mkdirs()
             fileMap.put(item.getString("id"), rel)
         }
@@ -95,7 +119,16 @@ class SyncEngine(
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         val name = item.optString("name")
-                        val rel = relativePath(item, remotePath, name) ?: return@withPermit
+                        val rel = synchronized(fileMap) {
+                            resolveRel(item, remotePath, rootId, fileMap)
+                        }
+                        if (rel == null) {
+                            // 예전에는 여기서 아무 표시 없이 버려져 "내려받음 0개"로만
+                            // 보였다. 이제는 세어서 결과에 드러낸다.
+                            synchronized(summary) { summary.unresolved++ }
+                            Log.w(TAG, "위치불명 항목: $name parent=${item.optJSONObject("parentReference")}")
+                            return@withPermit
+                        }
                         try {
                             val done = downloadFile(item, token, localRoot, rel, isInitial)
                             synchronized(summary) {
@@ -120,7 +153,31 @@ class SyncEngine(
         saveFileMap(fileMap)
         // 실패한 파일이 있으면 deltaLink를 갱신하지 않아 다음 동기화 때 다시 시도된다
         if (summary.failed == 0 && newDeltaLink != null) prefs.deltaLink = newDeltaLink
+        if (isInitial && summary.failed == 0) {
+            prefs.lastFullScanAt = nowMs
+            prefs.engineVersion = ENGINE_VERSION
+        }
+        Log.i(
+            TAG,
+            "sync 끝: 전체확인=$isInitial 항목=${items.size} 파일=${fileItems.size} " +
+                "경로없음=${fileItems.count { it.optJSONObject("parentReference")?.optString("path").isNullOrEmpty() }} → $summary"
+        )
         summary
+    }
+
+    /**
+     * 항목을 저장할 상대 경로. 먼저 parentReference.path 로 계산하고, path 가 없으면
+     * 부모 폴더 id(동기화 루트 또는 이미 알고 있는 하위 폴더)로 계산한다.
+     */
+    private fun resolveRel(item: JSONObject, remotePath: String, rootId: String, fileMap: JSONObject): String? {
+        val name = item.optString("name")
+        if (name.isEmpty()) return null
+        relativePath(item, remotePath, name)?.let { return it }
+        val parentId = item.optJSONObject("parentReference")?.optString("id").orEmpty()
+        if (parentId.isEmpty()) return null
+        if (rootId.isNotEmpty() && parentId == rootId) return name
+        val parentRel = fileMap.optString(parentId)
+        return if (parentRel.isNotEmpty()) "$parentRel/$name" else null
     }
 
     /**
@@ -148,10 +205,17 @@ class SyncEngine(
     ): Boolean {
         val target = File(localRoot, rel)
 
-        // 첫 전체 동기화 때만: 같은 크기의 파일이 이미 있으면 그대로 둔다 (재다운로드 방지)
+        // 전체 확인 때만: 같은 크기이고, 원드라이브 쪽 수정 시각 이후에 받은 파일이 이미
+        // 있으면 그대로 둔다 (재다운로드 방지). 받은 뒤에 원드라이브에서 다시 수정된
+        // 파일은 크기가 같아도 새로 받는다.
         if (isInitial && target.exists()) {
             val size = item.optLong("size", -1L)
-            if (size >= 0 && target.length() == size) return false
+            val remoteModifiedMs = runCatching {
+                java.time.Instant.parse(item.optString("lastModifiedDateTime")).toEpochMilli()
+            }.getOrDefault(0L)
+            if (size >= 0 && target.length() == size && target.lastModified() >= remoteModifiedMs) {
+                return false
+            }
         }
 
         target.parentFile?.mkdirs()
@@ -213,5 +277,13 @@ class SyncEngine(
 
     private fun saveFileMap(map: JSONObject) {
         mapFile.writeText(map.toString())
+    }
+
+    companion object {
+        private const val TAG = "SynDrive"
+        /** 엔진 동작이 바뀔 때 올린다 → 업데이트 후 첫 동기화에서 폴더 전체를 다시 확인. */
+        private const val ENGINE_VERSION = 2
+        /** 전체 확인 간격. 1시간 이상 주기로 쓰면 사실상 매번 전체 확인이 된다. */
+        private const val FULL_SCAN_INTERVAL_MS = 55L * 60 * 1000
     }
 }

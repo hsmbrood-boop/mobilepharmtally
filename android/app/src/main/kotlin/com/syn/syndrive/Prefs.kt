@@ -50,6 +50,16 @@ class Prefs(context: Context) {
         get() = sp.getString("delta_link", null)
         set(v) = sp.edit().putString("delta_link", v).apply()
 
+    /** 마지막으로 폴더 전체를 확인(전체 열거)한 시각(ms). 하루 1회 안전망용. */
+    var lastFullScanAt: Long
+        get() = sp.getLong("last_full_scan_at", 0L)
+        set(v) = sp.edit().putLong("last_full_scan_at", v).apply()
+
+    /** 마지막으로 전체 확인을 마친 동기화 엔진 버전. 엔진이 바뀌면 한 번 전체 재확인. */
+    var engineVersion: Int
+        get() = sp.getInt("engine_version", 0)
+        set(v) = sp.edit().putInt("engine_version", v).apply()
+
     var intervalMinutes: Int
         get() = sp.getInt("interval_minutes", 5)
         set(v) = sp.edit().putInt("interval_minutes", v).apply()
