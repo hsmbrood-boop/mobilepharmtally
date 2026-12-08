@@ -75,7 +75,8 @@ class MainActivity : FlutterActivity() {
                                 if (!auth.isSignedIn) {
                                     mapOf("ok" to false, "msg" to "Microsoft 로그인이 필요합니다 (폴더 버튼에서 설정)")
                                 } else {
-                                    val summary = SyncEngine(applicationContext, prefs, auth).sync { }
+                                    // 앱 실행/복귀/새로고침 — 폴더 전체를 확인해 빠진 파일을 채운다.
+                                    val summary = SyncEngine(applicationContext, prefs, auth).sync(forceFull = true) { }
                                     prefs.lastSyncInfo = "수동 — $summary"
                                     NewFileNotifier.notifyNewFiles(applicationContext, summary.newExcelFiles)
                                     mapOf("ok" to true, "msg" to summary.toString())

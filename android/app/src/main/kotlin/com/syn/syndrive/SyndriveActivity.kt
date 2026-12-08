@@ -302,7 +302,7 @@ class SyndriveActivity : AppCompatActivity() {
         appendLog("── ${now()} 수동 동기화 시작 ──")
         lifecycleScope.launch {
             try {
-                val summary = SyncEngine(this@SyndriveActivity, prefs, auth).sync { msg ->
+                val summary = SyncEngine(this@SyndriveActivity, prefs, auth).sync(forceFull = true) { msg ->
                     runOnUiThread { appendLog(msg) }
                 }
                 prefs.lastSyncInfo = "${now()} 수동 — $summary"

@@ -7,7 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -42,7 +44,20 @@ class SyncEngine(
             if (unresolved > 0) ", 위치불명 $unresolved" else ""
     }
 
-    suspend fun sync(log: (String) -> Unit): Summary = withContext(Dispatchers.IO) {
+    /**
+     * @param forceFull true 면 변경분(delta)이 아니라 폴더 전체를 확인한다. 사용자가 앱을
+     *   열거나 새로고침/지금 동기화를 눌렀을 때 쓴다 — 그 순간 빠진 파일이 있으면 반드시
+     *   채워지도록.
+     *
+     * 동기화는 앱 전체에서 한 번에 하나만 돈다(syncLock). 예전에는 자동 동기화와 앱
+     * 실행 시 동기화가 동시에 돌 수 있었고, 둘이 같은 새 파일을 같은 임시 파일로 받다가
+     * 늦게 끝난 쪽이 완성된 파일을 지우고 실패하면 "받았음" 표시만 남고 파일은 없는
+     * 상태가 될 수 있었다.
+     */
+    suspend fun sync(forceFull: Boolean = false, log: (String) -> Unit): Summary =
+        syncLock.withLock { syncLocked(forceFull, log) }
+
+    private suspend fun syncLocked(forceFull: Boolean, log: (String) -> Unit): Summary = withContext(Dispatchers.IO) {
         val remotePath = prefs.remotePath.trim().trim('/')
         if (remotePath.isEmpty()) throw IOException("원드라이브 폴더 경로를 입력하세요")
         val localPath = prefs.localDirPath?.trim()
@@ -61,7 +76,7 @@ class SyncEngine(
         // 폴더 전체를 다시 훑는다. delta 에서 어떤 이유로든 항목을 놓쳤더라도 다음 전체
         // 확인 때 빠진 파일이 채워진다. 이미 있는 같은 크기 파일은 다시 받지 않는다.
         val nowMs = System.currentTimeMillis()
-        if (prefs.engineVersion != ENGINE_VERSION ||
+        if (forceFull || prefs.engineVersion != ENGINE_VERSION ||
             nowMs - prefs.lastFullScanAt > FULL_SCAN_INTERVAL_MS
         ) {
             prefs.deltaLink = null
@@ -281,6 +296,8 @@ class SyncEngine(
 
     companion object {
         private const val TAG = "SynDrive"
+        /** 앱 전체에서 동기화가 한 번에 하나만 돌게 하는 잠금. */
+        private val syncLock = Mutex()
         /** 엔진 동작이 바뀔 때 올린다 → 업데이트 후 첫 동기화에서 폴더 전체를 다시 확인. */
         private const val ENGINE_VERSION = 2
         /** 전체 확인 간격. 1시간 이상 주기로 쓰면 사실상 매번 전체 확인이 된다. */
